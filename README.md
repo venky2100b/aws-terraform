@@ -1,5 +1,7 @@
 # DynamoDB to PostgreSQL RDS Pipeline with Terraform and AWS Glue
 
+> **PUBLIC DOCUMENTATION:** IDs, account numbers, bucket names, and endpoints below are illustrative placeholders. Actual values are stored only in local `README.private.md` (ignored by Git).
+
 > **Project status (21 December 2026):** Infrastructure and Glue JDBC connection created. **Glue ETL job creation is blocked** by an AWS Organizations permission restriction (`glue:CreateJob = explicitDeny`). The pipeline has **not** run end to end. This README documents the intended architecture, completed work, remaining steps, and the blocker accurately.
 
 ## 1. Goal
@@ -25,7 +27,7 @@ flowchart LR
 
 ```mermaid
 flowchart TB
-  subgraph AWS[Account 707604457643 · ap-southeast-2]
+  subgraph AWS[Account 123456789012 · ap-southeast-2]
     D[(DynamoDB employees<br/>regional service)]
     S3[(S3 Glue assets<br/>regional service)]
     SM[Secrets Manager<br/>RDS master secret]
@@ -57,31 +59,31 @@ The diagram shows **logical placement**: the RDS instance may be placed in eithe
 
 | Group | ID | Key rule |
 |---|---|---|
-| Glue | `sg-004dc096e19a691fa` | Self-referencing inbound TCP 0–65535 for Glue workers; outbound allowed |
-| PostgreSQL | `sg-048e1f2455295256e` | Inbound TCP 5432 **only from Glue SG** |
-| Secrets endpoint | `sg-0278e449fe0cd47de` | Inbound TCP 443 from Glue SG |
+| Glue | `sg-EXAMPLE-GLUE` | Self-referencing inbound TCP 0–65535 for Glue workers; outbound allowed |
+| PostgreSQL | `sg-EXAMPLE-POSTGRES` | Inbound TCP 5432 **only from Glue SG** |
+| Secrets endpoint | `sg-EXAMPLE-SECRETS` | Inbound TCP 443 from Glue SG |
 
 RDS is **not publicly accessible**. Local `psql` on a laptop cannot connect without a secure private access method. AWS Glue uses VPC network interfaces to reach the database.
 
-## 4. Provisioned resources
+## 4. Provisioned resources (identifiers sanitized)
 
 | Component | Terraform resource | Name / identifier | Status |
 |---|---|---|---|
-| VPC | `aws_vpc.pipeline_vpc` | `vpc-025d9c696630c5fb3` | Created |
-| Private subnet 1 | `aws_subnet.private_subnet_1` | `subnet-0b4f42a9389e9a146` | Created |
-| Private subnet 2 | `aws_subnet.private_subnet_2` | `subnet-08db3df939ebead95` | Created |
-| Route table | `aws_route_table.private_rt` | `rtb-0681bb1dfde6e8f5c` | Created |
+| VPC | `aws_vpc.pipeline_vpc` | `vpc-EXAMPLE` | Created |
+| Private subnet 1 | `aws_subnet.private_subnet_1` | `subnet-EXAMPLE-A` | Created |
+| Private subnet 2 | `aws_subnet.private_subnet_2` | `subnet-EXAMPLE-B` | Created |
+| Route table | `aws_route_table.private_rt` | `rtb-EXAMPLE` | Created |
 | DynamoDB | `aws_dynamodb_table.employees` | `employees` | Created; 2 items inserted |
 | RDS | `aws_db_instance.postgres` | `pipeline-postgres-db`, DB `employeedb` | Created |
 | Glue IAM role | `aws_iam_role.glue_role` | `pipeline-glue-service-role` | Created |
-| S3 bucket | `aws_s3_bucket.glue_bucket` | `pipeline-glue-assets-6f206be15023cfed812e7ebc23` | Created |
-| S3 endpoint | `aws_vpc_endpoint.s3` | `vpce-04ea88cb63122ea8d` | Created |
-| DynamoDB endpoint | `aws_vpc_endpoint.dynamodb` | `vpce-0037c86e3c90203be` | Created |
-| Secrets endpoint | `aws_vpc_endpoint.secretsmanager` | `vpce-010617150926f3dfa` | Created |
+| S3 bucket | `aws_s3_bucket.glue_bucket` | `YOUR-GLUE-ASSETS-BUCKET` | Created |
+| S3 endpoint | `aws_vpc_endpoint.s3` | `vpce-EXAMPLE-S3` | Created |
+| DynamoDB endpoint | `aws_vpc_endpoint.dynamodb` | `vpce-EXAMPLE-DYNAMODB` | Created |
+| Secrets endpoint | `aws_vpc_endpoint.secretsmanager` | `vpce-EXAMPLE-SECRETS` | Created |
 | Glue JDBC connection | `aws_glue_connection.postgres_connection` | `pipeline-postgres-connection` | Created; properties verified |
 | Glue ETL job | `aws_glue_job.dynamodb_to_postgres` | `dynamodb-to-postgres-job` | **NOT created: AccessDenied** |
 
-RDS endpoint: `pipeline-postgres-db.cryews2saaqi.ap-southeast-2.rds.amazonaws.com:5432`.
+RDS endpoint: `YOUR-RDS-ENDPOINT:5432`.
 
 The RDS master password is AWS-managed in Secrets Manager. **Do not copy secret values into this repository or the README.** The secret ARN can be obtained with `terraform output postgres_secret_arn`.
 
@@ -129,7 +131,7 @@ Keep `.terraform.lock.hcl` tracked. If your `employee.json` contains only public
 - Terraform CLI installed on Windows (used: Terraform v1.17.2).
 - AWS CLI v2 and credentials configured as profile `terraform-user`.
 - AWS provider pinned in `provider.tf` to compatible `hashicorp/aws` 6.x.
-- Region `ap-southeast-2` (Sydney), account `707604457643`.
+- Region `ap-southeast-2` (Sydney), account `123456789012`.
 - AWS permissions to create the relevant resources; **Glue job creation is currently denied by organization policy**.
 
 ```powershell
@@ -224,10 +226,10 @@ CREATE TABLE IF NOT EXISTS employees (
 
 - Name: `pipeline-postgres-connection`
 - Type: `JDBC`
-- URL: `jdbc:postgresql://pipeline-postgres-db.cryews2saaqi.ap-southeast-2.rds.amazonaws.com:5432/employeedb`
+- URL: `jdbc:postgresql://YOUR-RDS-ENDPOINT:5432/employeedb`
 - `SECRET_ID`: ARN of RDS-managed secret
-- Subnet: `subnet-0b4f42a9389e9a146`
-- Security group: `sg-004dc096e19a691fa`
+- Subnet: `subnet-EXAMPLE-A`
+- Security group: `sg-EXAMPLE-GLUE`
 
 Verified via:
 
@@ -247,7 +249,7 @@ Both `JDBC_CONNECTION_URL` and `SECRET_ID` were present. **This verifies metadat
 - Glue 5.0, Spark/Python (`glueetl`)
 - Worker type: `G.1X`; workers: `2`; timeout: `30` minutes
 - Role: `pipeline-glue-service-role`
-- Script location: `s3://pipeline-glue-assets-6f206be15023cfed812e7ebc23/scripts/glue_job.py`
+- Script location: `s3://YOUR-GLUE-ASSETS-BUCKET/scripts/glue_job.py`
 - Connection: `pipeline-postgres-connection`
 - Runtime parameter: `--SECRET_ARN` (ARN only, never password)
 
@@ -271,7 +273,7 @@ Terraform `apply` failed:
 
 ```text
 Error: creating Glue Job (dynamodb-to-postgres-job)
-AccessDeniedException: Account 707604457643 is denied access.
+AccessDeniedException: Account 123456789012 is denied access.
 ```
 
 Creating/saving a job through **AWS Glue Studio Visual ETL** failed with the same `createJob: AccessDeniedException`. The IAM user has the AWS-managed `AdministratorAccess` policy, but IAM simulation reported:
@@ -286,7 +288,7 @@ Creating/saving a job through **AWS Glue Studio Visual ETL** failed with the sam
 }
 ```
 
-`iam:PassRole` was simulated as allowed. AWS Organizations management account: `268522479292`; workload account: `707604457643`. This indicates an **Organizations policy restriction**, which IAM AdministratorAccess cannot override. The exact policy and whether it is a Free Plan guardrail have **not** been independently confirmed. Signing in as root in the workload/member account or switching from Terraform to Visual ETL does not bypass an SCP.
+`iam:PassRole` was simulated as allowed. AWS Organizations management account: `999999999999`; workload account: `123456789012`. This indicates an **Organizations policy restriction**, which IAM AdministratorAccess cannot override. The exact policy and whether it is a Free Plan guardrail have **not** been independently confirmed. Signing in as root in the workload/member account or switching from Terraform to Visual ETL does not bypass an SCP.
 
 ### Support case
 
@@ -333,9 +335,9 @@ aws sts get-caller-identity --profile terraform-user
 aws dynamodb scan --table-name employees --region ap-southeast-2 --profile terraform-user
 aws glue get-connection --name pipeline-postgres-connection --region ap-southeast-2 --profile terraform-user
 aws iam simulate-principal-policy `
-  --policy-source-arn arn:aws:iam::707604457643:user/terraform-user `
+  --policy-source-arn arn:aws:iam::123456789012:user/terraform-user `
   --action-names glue:CreateJob `
-  --resource-arns arn:aws:glue:ap-southeast-2:707604457643:job/dynamodb-to-postgres-job `
+  --resource-arns arn:aws:glue:ap-southeast-2:123456789012:job/dynamodb-to-postgres-job `
   --profile terraform-user
 ```
 
