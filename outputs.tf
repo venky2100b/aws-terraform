@@ -79,6 +79,12 @@ output "glue_connection_name" {
   value       = aws_glue_connection.postgres_connection.name
 }
 
-output "glue_job_name" {
-  value = aws_glue_job.dynamodb_to_postgres.name
+output "lambda_function_name" {
+  description = "DynamoDB to PostgreSQL Lambda function"
+  value       = aws_lambda_function.dynamodb_to_postgres.function_name
+}
+
+output "lambda_function_arn" {
+  description = "Lambda function ARN"
+  value       = aws_lambda_function.dynamodb_to_postgres.arn
 }
