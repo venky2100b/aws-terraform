@@ -1,4 +1,4 @@
-# DynamoDB to PostgreSQL RDS Pipeline with Terraform and AWS Glue
+# DynamoDB to PostgreSQL RDS Pipeline with Terraform and AWS Glue.
 
 > **PUBLIC DOCUMENTATION:** IDs, account numbers, bucket names, and endpoints below are illustrative placeholders. Actual values are stored only in local `README.private.md` (ignored by Git).
 
