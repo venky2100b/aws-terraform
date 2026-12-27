@@ -88,3 +88,13 @@ output "lambda_function_arn" {
   description = "Lambda function ARN"
   value       = aws_lambda_function.dynamodb_to_postgres.arn
 }
+
+output "glue_etl_job" {
+  description = "Glue Job Name"
+  value       = aws_glue_job.dynamodb_to_postgres.name
+}
+
+output "glue_job_arn" {
+  description = "Glue Job ARN"
+  value       = aws_glue_job.dynamodb_to_postgres.arn
+}

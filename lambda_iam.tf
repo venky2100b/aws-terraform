@@ -74,7 +74,7 @@ resource "aws_iam_role_policy" "lambda_secrets" {
           "secretsmanager:GetSecretValue"
         ]
 
-        Resource = aws_db_instance.postgres.l[0].secret_arn
+        Resource = aws_db_instance.postgres.master_user_secret[0].secret_arn
       }
     ]
   })
