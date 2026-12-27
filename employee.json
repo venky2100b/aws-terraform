@@ -1,0 +1,14 @@
+{
+  "employee_id": {
+    "S": "E002"
+  },
+  "name": {
+    "S": "Ram"
+  },
+  "department": {
+    "S": "Devops"
+  },
+  "salary": {
+    "N": "70000"
+  }
+}
