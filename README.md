@@ -1,355 +1,250 @@
-# DynamoDB to PostgreSQL RDS Pipeline with Terraform and AWS Glue.
+# DynamoDB to PostgreSQL RDS ETL Pipeline with AWS Glue and Terraform
 
-> **PUBLIC DOCUMENTATION:** IDs, account numbers, bucket names, and endpoints below are illustrative placeholders. Actual values are stored only in local `README.private.md` (ignored by Git).
+**Status: Successfully tested end to end (December 2026)**  
+**Region:** `ap-southeast-2` (Asia Pacific, Sydney)  
+**Infrastructure as Code:** Terraform  
+**ETL engine:** AWS Glue 5.0, Python / PySpark
 
-> **Project status (21 December 2026):** Infrastructure and Glue JDBC connection created. **Glue ETL job creation is blocked** by an AWS Organizations permission restriction (`glue:CreateJob = explicitDeny`). The pipeline has **not** run end to end. This README documents the intended architecture, completed work, remaining steps, and the blocker accurately.
+## Overview
 
-## 1. Goal
+This project provisions and operates a batch ETL pipeline that reads employee records from **Amazon DynamoDB**, transforms them using **AWS Glue (PySpark)**, and writes them to **Amazon RDS for PostgreSQL**. Terraform manages the AWS infrastructure and the Glue job. An earlier AWS Lambda implementation remains available as a separate alternative; the successful run documented here used Glue.
 
-Build an AWS data pipeline that reads employee records from **Amazon DynamoDB**, transforms them using **AWS Glue (Spark ETL)**, and writes them to a private **Amazon RDS for PostgreSQL** database. Provision infrastructure incrementally using **Terraform on Windows PowerShell**.
-
-Sample data: two records in DynamoDB table `employees`, with fields `employee_id`, `name`, `department`, and `salary`.
-
-## 2. Logical data flow
+### Architecture
 
 ```mermaid
 flowchart LR
-    D[(DynamoDB<br/>employees)] -->|Read / Scan| G[AWS Glue Spark ETL<br/>planned, blocked]
-    G -->|Transform fields / types| J[JDBC writer]
-    J -->|TCP 5432| R[(RDS PostgreSQL<br/>employeedb.employees)]
-    S[Secrets Manager<br/>RDS credentials] -->|GetSecretValue| G
-    B[(S3 assets bucket<br/>glue_job.py)] -->|Read script| G
+    D[(DynamoDB\nemployees)] -->|boto3 Scan| G[AWS Glue 5.0\nPython / PySpark]
+    G -->|Spark JDBC append\nTCP 5432| P[(Amazon RDS\nPostgreSQL\nemployeedb.employees)]
+    S[Secrets Manager\nRDS credentials] -->|GetSecretValue| G
+    B[(S3 bucket\nscripts/glue_job.py)] -->|ETL script| G
+    T[Terraform] -.provisions.-> G
+    T -.provisions.-> D
+    T -.provisions.-> P
+    G --> L[CloudWatch Logs]
 ```
 
-**Note:** This is the *target* flow, not a successful job execution.
-
-## 3. Network and security architecture
+### Network architecture
 
 ```mermaid
 flowchart TB
-  subgraph AWS[Account 123456789012 · ap-southeast-2]
-    D[(DynamoDB employees<br/>regional service)]
-    S3[(S3 Glue assets<br/>regional service)]
-    SM[Secrets Manager<br/>RDS master secret]
-    subgraph VPC[VPC 10.0.0.0/16]
-      RT[Private route table]
-      subgraph A[Private subnet 1 · 10.0.1.0/24]
-        G[Glue worker ENIs<br/>planned]
+    subgraph VPC[Existing VPC - 10.0.0.0/16]
+      subgraph Private[Private subnets]
+        G[Glue worker ENIs\nGlue security group]
+        R[(Private RDS PostgreSQL\nRDS security group)]
       end
-      subgraph B[Private subnet 2 · 10.0.2.0/24]
-        R[(RDS PostgreSQL<br/>private instance)]
-      end
-      DE[DynamoDB gateway endpoint]
-      SE[S3 gateway endpoint]
-      SME[Secrets Manager interface endpoint<br/>private DNS]
-      RT --- DE
-      RT --- SE
-      G -->|TCP 5432; postgres SG allows glue SG| R
-      G -->|HTTPS 443| SME
+      E1[DynamoDB gateway endpoint]
+      E2[S3 gateway endpoint]
+      E3[Secrets Manager interface endpoint]
     end
-    DE --> D
-    SE --> S3
-    SME --> SM
-  end
+    G -->|TCP 5432 allowed by RDS SG| R
+    G --> E1
+    G --> E2
+    G -->|HTTPS 443| E3
+    E1 --> D[(DynamoDB)]
+    E2 --> S[(S3)]
+    E3 --> M[Secrets Manager]
 ```
 
-The diagram shows **logical placement**: the RDS instance may be placed in either of the two private subnets by AWS, and the Secrets Manager interface endpoint uses endpoint ENIs. The DB subnet group spans two Availability Zones; Glue's JDBC connection is configured for subnet 1. Neither subnet has a NAT Gateway or public internet route in this project. Gateway endpoints are associated with the private route table.
+The diagrams are logical views; the job uses an existing Glue JDBC connection for VPC placement and security-group selection. Endpoint routing, DNS, and security-group permissions must be configured correctly.
 
-### Security groups
+## AWS resources
 
-| Group | ID | Key rule |
+| Component | Purpose | Configuration |
 |---|---|---|
-| Glue | `sg-EXAMPLE-GLUE` | Self-referencing inbound TCP 0–65535 for Glue workers; outbound allowed |
-| PostgreSQL | `sg-EXAMPLE-POSTGRES` | Inbound TCP 5432 **only from Glue SG** |
-| Secrets endpoint | `sg-EXAMPLE-SECRETS` | Inbound TCP 443 from Glue SG |
+| DynamoDB | Source | Table `employees` |
+| AWS Glue | Batch ETL | Job `dynamodb-to-postgres-etl`, Glue 5.0, 2 `G.1X` workers, 10-minute timeout |
+| S3 | Script storage | Terraform-managed bucket with prefix `pipeline-glue-assets-`, object `scripts/glue_job.py` |
+| Glue JDBC connection | VPC and RDS access | `pipeline-postgres-connection` |
+| Secrets Manager | Database credentials | RDS-managed master-user secret passed as `--SECRET_ARN` |
+| RDS PostgreSQL | Destination | Database `employeedb`, table `employees`, port 5432 |
+| IAM | Least-privilege Glue execution | Role `pipeline-glue-service-role` |
+| VPC networking | Private connectivity | Two private subnets, Glue/RDS security groups, DynamoDB/S3/Secrets Manager endpoints |
+| CloudWatch | Troubleshooting | Glue execution logs |
+| AWS Lambda | Previously working alternative | Separate `dynamodb-to-postgres-lambda` function; not used by this Glue job |
 
-RDS is **not publicly accessible**. Local `psql` on a laptop cannot connect without a secure private access method. AWS Glue uses VPC network interfaces to reach the database.
+> Public repository safety: actual AWS account IDs, ARNs, RDS hostnames, VPC/subnet/security-group IDs, and secret identifiers are intentionally omitted. Keep those in an untracked private runbook if needed.
 
-## 4. Provisioned resources (identifiers sanitized)
+## ETL processing
 
-| Component | Terraform resource | Name / identifier | Status |
-|---|---|---|---|
-| VPC | `aws_vpc.pipeline_vpc` | `vpc-EXAMPLE` | Created |
-| Private subnet 1 | `aws_subnet.private_subnet_1` | `subnet-EXAMPLE-A` | Created |
-| Private subnet 2 | `aws_subnet.private_subnet_2` | `subnet-EXAMPLE-B` | Created |
-| Route table | `aws_route_table.private_rt` | `rtb-EXAMPLE` | Created |
-| DynamoDB | `aws_dynamodb_table.employees` | `employees` | Created; 2 items inserted |
-| RDS | `aws_db_instance.postgres` | `pipeline-postgres-db`, DB `employeedb` | Created |
-| Glue IAM role | `aws_iam_role.glue_role` | `pipeline-glue-service-role` | Created |
-| S3 bucket | `aws_s3_bucket.glue_bucket` | `YOUR-GLUE-ASSETS-BUCKET` | Created |
-| S3 endpoint | `aws_vpc_endpoint.s3` | `vpce-EXAMPLE-S3` | Created |
-| DynamoDB endpoint | `aws_vpc_endpoint.dynamodb` | `vpce-EXAMPLE-DYNAMODB` | Created |
-| Secrets endpoint | `aws_vpc_endpoint.secretsmanager` | `vpce-EXAMPLE-SECRETS` | Created |
-| Glue JDBC connection | `aws_glue_connection.postgres_connection` | `pipeline-postgres-connection` | Created; properties verified |
-| Glue ETL job | `aws_glue_job.dynamodb_to_postgres` | `dynamodb-to-postgres-job` | **NOT created: AccessDenied** |
+1. Glue loads the Python script from S3.
+2. The script uses `boto3` to scan DynamoDB `employees`, including pagination via `LastEvaluatedKey`.
+3. It builds a Spark DataFrame with `employee_id` (string), `name` (string), `department` (string), and `salary` (decimal 12,2).
+4. It retrieves PostgreSQL credentials from Secrets Manager using the `--SECRET_ARN` job argument.
+5. It writes the DataFrame through the PostgreSQL JDBC driver using `.mode("append")`.
+6. Glue reports job status and logs; PostgreSQL SQL queries verify the destination data.
 
-RDS endpoint: `YOUR-RDS-ENDPOINT:5432`.
+**Current behavior:** This is a full-table batch scan, not DynamoDB Streams CDC. `append` does **not** implement upsert or deduplication. Re-running with existing employee IDs may fail on a primary key or insert duplicates if no uniqueness constraint exists.
 
-The RDS master password is AWS-managed in Secrets Manager. **Do not copy secret values into this repository or the README.** The secret ARN can be obtained with `terraform output postgres_secret_arn`.
+## Terraform project layout
 
-## 5. Repository layout
+Illustrative structure (adapt to your actual filenames):
 
 ```text
 aws-terraform/
-├── provider.tf
-├── vpc.tf
-├── subnets.tf
-├── routes.tf
-├── security_groups.tf
-├── dynamodb.tf
-├── rds.tf
-├── iam.tf
-├── s3.tf
-├── vpc_endpoints.tf
-├── glue_connection.tf
-├── glue_job.tf              # Planned Glue job; apply currently fails
-├── outputs.tf
-├── glue_job.py              # ETL prototype; not successfully executed
-├── .terraform.lock.hcl      # Commit to source control
-└── README.md
+  provider.tf
+  vpc.tf
+  subnets.tf
+  routes.tf
+  security_groups.tf
+  dynamodb.tf
+  rds.tf
+  iam.tf
+  s3.tf
+  vpc_endpoints.tf
+  glue_connection.tf
+  glue_job.tf
+  glue_job.py
+  outputs.tf
+  README.md
+  .gitignore
 ```
 
-Terraform loads **all `.tf` files in the current directory** into one root module and state. The file boundaries organize resources, not independently executable units. Add and apply resources incrementally, reviewing each plan. Never use `terraform apply file.tf`.
+The deployed Glue job points to an existing S3 script:
 
-Suggested `.gitignore`:
+```hcl
+resource "aws_glue_job" "dynamodb_to_postgres" {
+  name              = "dynamodb-to-postgres-etl"
+  role_arn          = aws_iam_role.glue_role.arn
+  glue_version      = "5.0"
+  worker_type       = "G.1X"
+  number_of_workers = 2
+  timeout           = 10
 
-```gitignore
-.terraform/
-*.tfstate
-*.tfstate.*
-crash.log
-*.tfplan
-*.tfvars
-*.tfvars.json
-employee.json
+  connections = [aws_glue_connection.postgres_connection.name]
+
+  command {
+    name            = "glueetl"
+    python_version  = "3"
+    script_location = "s3://${aws_s3_bucket.glue_bucket.bucket}/scripts/glue_job.py"
+  }
+
+  default_arguments = {
+    "--job-language"                    = "python"
+    "--SECRET_ARN"                      = aws_db_instance.postgres.master_user_secret[0].secret_arn
+    "--enable-continuous-cloudwatch-log" = "true"
+  }
+}
 ```
 
-Keep `.terraform.lock.hcl` tracked. If your `employee.json` contains only public sample data it can be committed separately, but never commit credentials or production data.
+This configuration references an **already uploaded** S3 object. If your repository also defines `aws_s3_object.glue_script`, use that resource consistently instead, and ensure the local script matches the deployed S3 object. Do not define duplicate resources for the same object.
 
-## 6. Prerequisites
+## Deploy and run
 
-- Terraform CLI installed on Windows (used: Terraform v1.17.2).
-- AWS CLI v2 and credentials configured as profile `terraform-user`.
-- AWS provider pinned in `provider.tf` to compatible `hashicorp/aws` 6.x.
-- Region `ap-southeast-2` (Sydney), account `123456789012`.
-- AWS permissions to create the relevant resources; **Glue job creation is currently denied by organization policy**.
+### Prerequisites
 
-```powershell
-aws sts get-caller-identity --profile terraform-user
-terraform version
-terraform init
-terraform fmt
-terraform validate
-terraform plan
-```
+- AWS CLI and Terraform configured with an authorized profile (examples use `terraform-user`).
+- Existing Terraform state tracking deployed infrastructure. Back up local state securely.
+- RDS instance status **available** before executing the job.
+- S3 script present at `scripts/glue_job.py`.
+- Glue role can scan DynamoDB, read the script, retrieve the secret, and access required VPC/network resources.
 
-Check for unexpected **destroy** or **replace** actions before applying.
-
-## 7. Build sequence and dependencies
-
-```mermaid
-flowchart TD
- P[Provider / AWS profile] --> V[VPC]
- V --> N[Two private subnets]
- N --> RT[Private route table + associations]
- V --> SG[Glue and RDS security groups]
- P --> D[DynamoDB employees]
- N --> DB[DB subnet group + RDS PostgreSQL]
- SG --> DB
- D --> IAM[Glue IAM role and read policy]
- DB --> IAM
- RT --> EP[S3 / DynamoDB gateway endpoints]
- N --> EP
- SG --> EP
- IAM --> C[Glue JDBC connection]
- DB --> C
- EP --> C
- C --> JOB[Glue ETL job: blocked]
- IAM --> JOB
-```
-
-### Terraform apply loop
+### Terraform checks (PowerShell)
 
 ```powershell
 cd C:\aws-terraform
 terraform fmt
 terraform validate
 terraform plan
-terraform apply
-terraform output
 ```
 
-`terraform output` shows the IDs and endpoint of resources already in Terraform state. A successful `plan` does **not** mean the AWS API will authorize `apply`.
+Review the plan before `terraform apply`, especially if it proposes recreating an existing VPC, database, or Lambda. The project previously recovered an empty local state from a valid backup. Never apply an unexpected mass-creation plan against existing infrastructure.
 
-## 8. DynamoDB source
-
-- Table: `employees`
-- Billing mode: `PAY_PER_REQUEST`
-- Partition key: `employee_id` (String)
-- Example item: `employee_id=E001`, `name=Ravi`, `department=IT`, `salary=50000` (Number)
-- Two sample items were inserted using AWS CLI. Use JSON files with `file://` in PowerShell to avoid shell quoting problems.
+### Inspect Glue configuration
 
 ```powershell
-aws dynamodb scan `
-  --table-name employees `
-  --region ap-southeast-2 `
-  --profile terraform-user
+aws glue get-job `
+  --job-name dynamodb-to-postgres-etl `
+  --query "Job.{Name:Name,Script:Command.ScriptLocation,Connections:Connections.Connections,GlueVersion:GlueVersion}" `
+  --profile terraform-user `
+  --region ap-southeast-2
 ```
 
-The IAM role has `dynamodb:DescribeTable` and `dynamodb:Scan` permissions on the source table. For a production-sized dataset, prefer Glue's distributed DynamoDB connector over a single-driver `boto3` scan.
+### Run Glue manually
 
-## 9. PostgreSQL target
+```powershell
+aws glue start-job-run `
+  --job-name dynamodb-to-postgres-etl `
+  --profile terraform-user `
+  --region ap-southeast-2
+```
 
-- Engine: PostgreSQL on RDS
-- Instance: `db.t3.micro`, 20 GiB `gp3`, single AZ (learning setup)
-- DB: `employeedb`
-- User: `postgres`, master password managed by Secrets Manager
-- Private DB subnet group spans both private subnets
-- Port: `5432`, allowed from Glue SG only
+Use the returned run ID:
 
-Intended destination schema:
+```powershell
+aws glue get-job-run `
+  --job-name dynamodb-to-postgres-etl `
+  --run-id YOUR_JOB_RUN_ID `
+  --query "JobRun.{State:JobRunState,Error:ErrorMessage,ExecutionTime:ExecutionTime}" `
+  --profile terraform-user `
+  --region ap-southeast-2
+```
+
+## Verify data in PostgreSQL
+
+From an AWS CloudShell environment **with network access to the private RDS instance** (or another authorized host):
+
+```bash
+psql -h YOUR_PRIVATE_RDS_HOSTNAME -p 5432 -U postgres -d employeedb
+```
+
+Enter the database password at the prompt; do not store it in this README.
 
 ```sql
-CREATE TABLE IF NOT EXISTS employees (
-  employee_id VARCHAR(64) PRIMARY KEY,
-  name TEXT,
-  department TEXT,
-  salary NUMERIC(12,2)
-);
+SELECT employee_id, name, department, salary
+FROM employees
+ORDER BY employee_id;
+
+SELECT COUNT(*) FROM employees;
+
+SELECT employee_id, COUNT(*)
+FROM employees
+GROUP BY employee_id
+HAVING COUNT(*) > 1;
 ```
 
-**Not yet verified:** The PostgreSQL `employees` table has not been confirmed to exist. A Spark JDBC writer can create a table when missing if permissions allow, but automatic table creation may not establish the desired primary key. Create the table explicitly through a secure private connection before a production-style run.
+### Verified result
 
-## 10. Glue connection and job design
+After starting the previously stopped RDS instance and rerunning the Glue job, the job **succeeded**. A PostgreSQL query returned **six rows**, including the two newly loaded employee IDs `E0001` and `E0002`:
 
-### JDBC connection (created)
+| employee_id | name | department | salary |
+|---|---|---|---:|
+| E002 | Ram | Devops | 70000.00 |
+| E001 | Ravi | IT | 50000.00 |
+| E003 | Ramanujam | Devops-v | 3000.00 |
+| E004 | Sam | IT-v2 | 70000.00 |
+| **E0002** | **Ramanujam** | **Devops-v** | **3000.00** |
+| **E0001** | **Sam** | **IT-v2** | **70000.00** |
 
-- Name: `pipeline-postgres-connection`
-- Type: `JDBC`
-- URL: `jdbc:postgresql://YOUR-RDS-ENDPOINT:5432/employeedb`
-- `SECRET_ID`: ARN of RDS-managed secret
-- Subnet: `subnet-EXAMPLE-A`
-- Security group: `sg-EXAMPLE-GLUE`
+The first four rows were already present; the last two demonstrate the successful Glue load. This confirms the **end-to-end batch transfer** for the tested records, not automatic ongoing synchronization.
 
-Verified via:
+## Troubleshooting
 
-```powershell
-aws glue get-connection `
-  --name pipeline-postgres-connection `
-  --region ap-southeast-2 `
-  --profile terraform-user `
-  --query "Connection.ConnectionProperties"
-```
+| Problem | Cause / resolution |
+|---|---|
+| `PSQLException: The connection attempt failed` | In the test, RDS had been stopped to reduce cost. Starting RDS and rerunning Glue resolved the failure. Also check VPC routing and TCP 5432 security-group access. |
+| Glue job creation `AccessDeniedException` | AWS account restriction originally blocked job creation; AWS Support resolved it. |
+| Terraform unexpectedly plans 35 creations | Local state was empty. A matching older state backup contained 32 resources; verify state and imports before applying. |
+| Primary-key conflict or duplicate records | Current JDBC writer uses append. Use idempotent upsert/staging logic for repeatable production runs. |
+| Secrets retrieval fails | Check `--SECRET_ARN`, IAM permission, Secrets Manager endpoint, DNS, and HTTPS connectivity. |
+| DynamoDB scan fails | Check IAM `Scan`/`DescribeTable`, region, endpoint routes, and throughput. |
+| Glue run succeeds but rows missing | Check job logs, table name, database name, SQL query, and whether the job processed an empty source. |
 
-Both `JDBC_CONNECTION_URL` and `SECRET_ID` were present. **This verifies metadata, not successful database authentication.**
+## Security and cost notes
 
-### Planned ETL job (blocked)
+- Keep RDS in private subnets. Allow inbound TCP 5432 only from the Glue security group and approved administration paths.
+- Store credentials in AWS Secrets Manager, not in the README or source code.
+- Protect Terraform state, which can contain sensitive data. Exclude `*.tfstate`, `*.tfstate.*`, `*.tfvars`, `.terraform/`, and `README.private.md` from public Git commits.
+- Glue compute and RDS uptime incur charges. Stop RDS when not needed for this learning project, but **start it before a Glue run** and wait until its status is `available`.
+- Avoid unnecessary Glue reruns while using append mode; they can add duplicate rows or fail on uniqueness constraints.
+- For production, consider incremental loading, retry/error handling, JDBC batching, an idempotent upsert strategy, monitoring/alarms, and scheduled orchestration.
 
-- Name: `dynamodb-to-postgres-job`
-- Glue 5.0, Spark/Python (`glueetl`)
-- Worker type: `G.1X`; workers: `2`; timeout: `30` minutes
-- Role: `pipeline-glue-service-role`
-- Script location: `s3://YOUR-GLUE-ASSETS-BUCKET/scripts/glue_job.py`
-- Connection: `pipeline-postgres-connection`
-- Runtime parameter: `--SECRET_ARN` (ARN only, never password)
+## Implementation history
 
-The prototype `glue_job.py` reads DynamoDB via `boto3`, maps to a Spark DataFrame, fetches credentials from Secrets Manager, and appends via JDBC. It has **not been run or validated end to end**. Repeated append runs can create duplicate employee rows or primary-key conflicts. Before production use, implement an idempotent upsert/merge and robust retries, logging, schema checks, and pagination/error handling.
+1. Provisioned DynamoDB, VPC, private subnets, endpoints, security groups, IAM, S3, RDS, and Glue JDBC connection with Terraform.
+2. AWS Glue job creation was initially blocked by an account restriction. A Lambda-based transfer was implemented and verified as an alternative.
+3. AWS Support resolved the Glue restriction. Created `dynamodb-to-postgres-etl` with Terraform and configured the S3 PySpark script and JDBC connection.
+4. Restored Terraform tracking after discovering an empty state file; reconciled existing resources rather than recreating them.
+5. Initial Glue execution failed to connect to PostgreSQL because RDS was stopped.
+6. Started RDS, reran Glue successfully, and verified `E0001` and `E0002` in PostgreSQL.
 
-### Script upload / verification
-
-```powershell
-$bucket = terraform output -raw glue_s3_bucket_name
-aws s3 cp .\glue_job.py "s3://$bucket/scripts/glue_job.py" `
-  --region ap-southeast-2 --profile terraform-user
-aws s3 ls "s3://$bucket/scripts/" `
-  --region ap-southeast-2 --profile terraform-user
-```
-
-The Terraform job definition references the S3 path but does **not** upload the script by itself. Verify the object exists before running a job.
-
-## 11. Current blocker: AWS Glue CreateJob denied
-
-Terraform `apply` failed:
-
-```text
-Error: creating Glue Job (dynamodb-to-postgres-job)
-AccessDeniedException: Account 123456789012 is denied access.
-```
-
-Creating/saving a job through **AWS Glue Studio Visual ETL** failed with the same `createJob: AccessDeniedException`. The IAM user has the AWS-managed `AdministratorAccess` policy, but IAM simulation reported:
-
-```json
-{
-  "EvalActionName": "glue:CreateJob",
-  "EvalDecision": "explicitDeny",
-  "OrganizationsDecisionDetail": {
-    "AllowedByOrganizations": false
-  }
-}
-```
-
-`iam:PassRole` was simulated as allowed. AWS Organizations management account: `999999999999`; workload account: `123456789012`. This indicates an **Organizations policy restriction**, which IAM AdministratorAccess cannot override. The exact policy and whether it is a Free Plan guardrail have **not** been independently confirmed. Signing in as root in the workload/member account or switching from Terraform to Visual ETL does not bypass an SCP.
-
-### Support case
-
-An AWS Basic Support case form was prepared with:
-
-- Case type: **Account and billing**
-- Service: **Account**
-- Category: **Other Account Issues**
-- Severity: **General question**
-- Communication: **Web**
-- Subject: **AWS Glue CreateJob Access Denied on Free Plan**
-
-**Case submission and support response are not confirmed.** Ask AWS whether `glue:CreateJob` is restricted by the Free Plan / organization controls, whether Glue can be enabled **without upgrading**, and what happens to existing resources and promotional credits if an upgrade is necessary. Do not remove organizational guardrails blindly.
-
-## 12. Next steps after AWS authorizes Glue
-
-1. Confirm the support outcome and that `glue:CreateJob` is allowed for the actual job ARN.
-2. Check the Glue script is in S3 and all job role permissions are correct.
-3. Review `terraform plan` and apply `aws_glue_job.dynamodb_to_postgres`.
-4. Verify `aws glue get-job --job-name dynamodb-to-postgres-job --region ap-southeast-2 --profile terraform-user`.
-5. Ensure the target table exists with a primary key, and test JDBC connectivity and secret retrieval.
-6. Start one controlled job run; monitor Glue job runs and CloudWatch logs.
-7. Query `SELECT employee_id, name, department, salary FROM employees ORDER BY employee_id;` in PostgreSQL via a secure private connection. Compare against DynamoDB's two items.
-8. Make writes idempotent, add monitoring, and schedule only after manual execution succeeds.
-
-Potential additional work: confirm Glue's S3 script access, network paths for all runtime APIs, secret KMS permissions if a customer-managed key is used, and CloudWatch log permissions. These are **runtime checks**, not explanations for the current CreateJob API denial.
-
-## 13. Cost, safety, and cleanup
-
-- **RDS** charges for instance and storage while provisioned, even when idle.
-- **Secrets Manager** secrets and **interface VPC endpoints** can incur charges.
-- **S3/DynamoDB gateway endpoints** have no hourly endpoint fee; service requests/storage still may cost money.
-- **Glue** charges for job execution when permitted and run.
-- Free Plan credits and service restrictions vary; monitor AWS Settings/Billing. Do not assume every resource is free.
-- Use a budget/alerts, least-privilege roles, private RDS, and never commit AWS access keys, database passwords, or Terraform state.
-- `terraform destroy` deletes managed resources and can remove data. RDS configuration in this learning setup has `skip_final_snapshot = true`, so destruction can cause irreversible data loss. Export or back up anything important first.
-
-## 14. Useful verification commands
-
-```powershell
-terraform output
-terraform state list
-aws sts get-caller-identity --profile terraform-user
-aws dynamodb scan --table-name employees --region ap-southeast-2 --profile terraform-user
-aws glue get-connection --name pipeline-postgres-connection --region ap-southeast-2 --profile terraform-user
-aws iam simulate-principal-policy `
-  --policy-source-arn arn:aws:iam::123456789012:user/terraform-user `
-  --action-names glue:CreateJob `
-  --resource-arns arn:aws:glue:ap-southeast-2:123456789012:job/dynamodb-to-postgres-job `
-  --profile terraform-user
-```
-
-## 15. References
-
-- [AWS Glue Studio visual ETL](https://docs.aws.amazon.com/glue/latest/dg/author-job-glue.html)
-- [AWS Glue DynamoDB connections](https://docs.aws.amazon.com/glue/latest/dg/aws-glue-programming-etl-connect-dynamodb-home.html)
-- [AWS Glue JDBC in a VPC](https://docs.aws.amazon.com/glue/latest/dg/connection-JDBC-VPC.html)
-- [Glue Secrets Manager credentials](https://docs.aws.amazon.com/glue/latest/dg/connection-properties-secrets-manager.html)
-- [AWS Glue IAM troubleshooting](https://docs.aws.amazon.com/glue/latest/dg/security_iam_troubleshoot.html)
-- [Terraform AWS provider](https://registry.terraform.io/providers/hashicorp/aws/latest/docs)
-
----
-
-**Status summary:** Networking, source table, private PostgreSQL instance, IAM role, S3, endpoints, and Glue JDBC connection are created. **No Glue job exists and no DynamoDB-to-PostgreSQL transfer has been demonstrated yet.**
+**Outcome:** AWS Glue batch ETL from DynamoDB to PostgreSQL RDS is working for the tested records.
